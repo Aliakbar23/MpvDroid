@@ -6,6 +6,19 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:screen_brightness/screen_brightness.dart';
+import '../services/playback_history.dart';
+
+class PlaylistEntry {
+  const PlaylistEntry({
+    required this.source,
+    required this.title,
+    this.audioUrl,
+  });
+
+  final String source;
+  final String title;
+  final String? audioUrl;
+}
 
 class _VideoChapter {
   const _VideoChapter({
@@ -24,10 +37,16 @@ class VideoPlayerScreen extends StatefulWidget {
     super.key,
     required this.source,
     required this.title,
+    this.audioUrl,
+    this.playlist,
+    this.initialIndex = 0,
   });
 
   final String source;
   final String title;
+  final String? audioUrl;
+  final List<PlaylistEntry>? playlist;
+  final int initialIndex;
 
   @override
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
@@ -41,6 +60,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<double>? _volumeSub;
 
+  late List<PlaylistEntry> _playlist;
+  late int _currentIndex;
+
   BoxFit _fit = BoxFit.contain;
   double _rate = 1.0;
   bool _isFastForwarding = false;
@@ -50,20 +72,35 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   double _volume = 100.0;
   double _brightness = 0.5;
   bool _chaptersLoaded = false;
+  bool _resumeApplied = false;
   List<_VideoChapter> _chapters = const [];
   _VideoChapter? _introChapter;
   Duration _currentPosition = Duration.zero;
   Duration _totalDuration = Duration.zero;
   int _quickSkipSeconds = 85;
+  DateTime _lastSavedAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   String? _osdText;
   IconData? _osdIcon;
   Timer? _osdTimer;
 
+  PlaylistEntry get _currentEntry => _playlist[_currentIndex];
+
   @override
   void initState() {
     super.initState();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _playlist = widget.playlist != null && widget.playlist!.isNotEmpty
+        ? widget.playlist!
+        : [
+            PlaylistEntry(
+              source: widget.source,
+              title: widget.title,
+              audioUrl: widget.audioUrl,
+            ),
+          ];
+    _currentIndex = widget.initialIndex.clamp(0, _playlist.length - 1);
+
     _player = Player();
     _controller = VideoController(_player);
     _initBrightness();
@@ -78,14 +115,68 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       if (d > Duration.zero && !_chaptersLoaded) {
         _chaptersLoaded = true;
         _loadChapters(d);
+        _applyResumeIfAvailable(d);
       }
     });
 
     _positionSub = _player.stream.position.listen((p) {
-      if (mounted) setState(() => _currentPosition = p);
+      if (!mounted) return;
+      setState(() => _currentPosition = p);
+      final now = DateTime.now();
+      if (now.difference(_lastSavedAt).inSeconds >= 5) {
+        _lastSavedAt = now;
+        PlaybackHistory.savePosition(_currentEntry.source, p, _totalDuration);
+      }
     });
 
-    _player.open(Media(widget.source));
+    _openCurrentEntry();
+  }
+
+  Future<void> _openCurrentEntry() async {
+    _chaptersLoaded = false;
+    _resumeApplied = false;
+    setState(() {
+      _chapters = const [];
+      _introChapter = null;
+      _currentPosition = Duration.zero;
+      _totalDuration = Duration.zero;
+    });
+
+    await _player.open(Media(_currentEntry.source));
+    if (_currentEntry.audioUrl != null) {
+      try {
+        final platform = _player.platform;
+        if (platform is NativePlayer) {
+          await platform.setProperty('audio-file', _currentEntry.audioUrl!);
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _applyResumeIfAvailable(Duration total) async {
+    if (_resumeApplied) return;
+    _resumeApplied = true;
+    final saved = await PlaybackHistory.getSavedPosition(_currentEntry.source);
+    if (saved != null && saved < total - const Duration(seconds: 5)) {
+      await _player.seek(saved);
+      if (mounted) {
+        _showOsd(
+          Icons.history_rounded,
+          'Lanjut dari ${_formatDuration(saved)}',
+        );
+      }
+    }
+  }
+
+  Future<void> _playIndex(int index) async {
+    if (index < 0 || index >= _playlist.length) return;
+    await PlaybackHistory.savePosition(
+      _currentEntry.source,
+      _currentPosition,
+      _totalDuration,
+    );
+    setState(() => _currentIndex = index);
+    await _openCurrentEntry();
   }
 
   Future<void> _initBrightness() async {
@@ -146,6 +237,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   @override
   void dispose() {
+    PlaybackHistory.savePosition(
+      _currentEntry.source,
+      _currentPosition,
+      _totalDuration,
+    );
     _osdTimer?.cancel();
     _durationSub?.cancel();
     _positionSub?.cancel();
@@ -402,6 +498,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final hasPrev = _currentIndex > 0;
+    final hasNext = _currentIndex < _playlist.length - 1;
+
     final controlsTheme = MaterialVideoControlsThemeData(
       displaySeekBar: true,
       automaticallyImplySkipNextButton: false,
@@ -414,7 +513,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         const SizedBox(width: 8),
         Expanded(
           child: Text(
-            widget.title,
+            _currentEntry.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
@@ -424,6 +523,24 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             ),
           ),
         ),
+        if (_playlist.length > 1) ...[
+          IconButton(
+            tooltip: 'Previous Video',
+            icon: Icon(
+              Icons.skip_previous_rounded,
+              color: hasPrev ? Colors.white : Colors.white38,
+            ),
+            onPressed: hasPrev ? () => _playIndex(_currentIndex - 1) : null,
+          ),
+          IconButton(
+            tooltip: 'Next Video',
+            icon: Icon(
+              Icons.skip_next_rounded,
+              color: hasNext ? Colors.white : Colors.white38,
+            ),
+            onPressed: hasNext ? () => _playIndex(_currentIndex + 1) : null,
+          ),
+        ],
         IconButton(
           tooltip: 'Chapters & Skip Intro',
           icon: const Icon(Icons.fast_forward_rounded, color: Colors.white),
@@ -476,67 +593,62 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             Positioned.fill(
               top: 56,
               bottom: 72,
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final width = constraints.maxWidth;
-                  return Row(
-                    children: [
-                      Expanded(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onDoubleTap: () =>
-                              _seekBy(const Duration(seconds: -10)),
-                          onLongPressStart: (_) async {
-                            setState(() => _isFastForwarding = true);
-                            await _player.setRate(2.0);
-                          },
-                          onLongPressEnd: (_) async {
-                            setState(() => _isFastForwarding = false);
-                            await _player.setRate(_rate);
-                          },
-                          onVerticalDragUpdate: (details) async {
-                            final delta = -details.delta.dy / 250;
-                            _brightness = (_brightness + delta).clamp(0.0, 1.0);
-                            try {
-                              await ScreenBrightness()
-                                  .setApplicationScreenBrightness(_brightness);
-                            } catch (_) {}
-                            _showOsd(
-                              Icons.brightness_6_rounded,
-                              'Brightness ${(_brightness * 100).round()}%',
-                            );
-                          },
-                        ),
-                      ),
-                      Expanded(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onDoubleTap: () =>
-                              _seekBy(const Duration(seconds: 10)),
-                          onLongPressStart: (_) async {
-                            setState(() => _isFastForwarding = true);
-                            await _player.setRate(2.0);
-                          },
-                          onLongPressEnd: (_) async {
-                            setState(() => _isFastForwarding = false);
-                            await _player.setRate(_rate);
-                          },
-                          onVerticalDragUpdate: (details) async {
-                            final delta = -details.delta.dy / (width > 0 ? 2 : 2);
-                            _volume = (_volume + delta).clamp(0.0, 100.0);
-                            await _player.setVolume(_volume);
-                            _showOsd(
-                              _volume == 0
-                                  ? Icons.volume_off_rounded
-                                  : Icons.volume_up_rounded,
-                              'Volume ${_volume.round()}%',
-                            );
-                          },
-                        ),
-                      ),
-                    ],
-                  );
-                },
+              child: Row(
+                children: [
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onDoubleTap: () =>
+                          _seekBy(const Duration(seconds: -10)),
+                      onLongPressStart: (_) async {
+                        setState(() => _isFastForwarding = true);
+                        await _player.setRate(2.0);
+                      },
+                      onLongPressEnd: (_) async {
+                        setState(() => _isFastForwarding = false);
+                        await _player.setRate(_rate);
+                      },
+                      onVerticalDragUpdate: (details) async {
+                        final delta = -details.delta.dy / 250;
+                        _brightness = (_brightness + delta).clamp(0.0, 1.0);
+                        try {
+                          await ScreenBrightness()
+                              .setApplicationScreenBrightness(_brightness);
+                        } catch (_) {}
+                        _showOsd(
+                          Icons.brightness_6_rounded,
+                          'Brightness ${(_brightness * 100).round()}%',
+                        );
+                      },
+                    ),
+                  ),
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onDoubleTap: () =>
+                          _seekBy(const Duration(seconds: 10)),
+                      onLongPressStart: (_) async {
+                        setState(() => _isFastForwarding = true);
+                        await _player.setRate(2.0);
+                      },
+                      onLongPressEnd: (_) async {
+                        setState(() => _isFastForwarding = false);
+                        await _player.setRate(_rate);
+                      },
+                      onVerticalDragUpdate: (details) async {
+                        final delta = -details.delta.dy / 2;
+                        _volume = (_volume + delta).clamp(0.0, 100.0);
+                        await _player.setVolume(_volume);
+                        _showOsd(
+                          _volume == 0
+                              ? Icons.volume_off_rounded
+                              : Icons.volume_up_rounded,
+                          'Volume ${_volume.round()}%',
+                        );
+                      },
+                    ),
+                  ),
+                ],
               ),
             ),
           if (_isFastForwarding)

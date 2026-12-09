@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>mpvdroid</title>
+  <g transform="translate(46 0)" fill="#000000" stroke="#000000" stroke-linejoin="round">
+    <polygon points="170,356 170,668 376,512" stroke-width="64"/>
+    <polygon points="478,292 478,732 792,512" stroke-width="72"/>
+  </g>
+</svg>
